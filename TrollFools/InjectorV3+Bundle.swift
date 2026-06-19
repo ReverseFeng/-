@@ -34,6 +34,92 @@ extension InjectorV3 {
         !injectedAssetURLsInBundle(bundleURL).isEmpty
     }
 
+    /// More accurate check that only counts assets actually injected by TrollFools.
+    /// Unlike `hasInjectedAsset`, this won't be fooled by third-party dylibs that
+    /// the app ships with (e.g. Bugly, Firebase, Lottie).
+    ///
+    /// Detection logic:
+    /// 1. .bundle / .framework with `.troll-fools` marker → definitely ours.
+    /// 2. .dylib that appears in the backup diff (present in current Mach-O but
+    ///    absent from the `.troll-fools.bak` backup) → was added by injection.
+    /// 3. CydiaSubstrate.framework existence → we put it there.
+    var hasInjectedAssetByTrollFools: Bool {
+        // Quick check: if CydiaSubstrate.framework is present, something is injected.
+        let substrateFwkURL = bundleURL.appendingPathComponent("Frameworks/\(Self.substrateFwkName)")
+        guard FileManager.default.fileExists(atPath: substrateFwkURL.path) else {
+            // No substrate = definitely nothing injected by us.
+            return false
+        }
+
+        // Check for .bundle or .framework with our marker
+        let markedBundles = injectedBundleURLsInBundle(bundleURL)
+        if !markedBundles.isEmpty {
+            return true
+        }
+
+        let markedFrameworks = (try? FileManager.default.contentsOfDirectory(
+            at: bundleURL.appendingPathComponent("Frameworks"),
+            includingPropertiesForKeys: nil
+        ))?.filter {
+            $0.pathExtension.lowercased() == "framework" &&
+            !Self.ignoredDylibAndFrameworkNames.contains($0.lastPathComponent.lowercased()) &&
+            checkIsInjectedBundle($0)
+        } ?? []
+        if !markedFrameworks.isEmpty {
+            return true
+        }
+
+        // For dylibs: use backup diff to determine which ones we added.
+        // Compare current load commands vs. backup load commands.
+        var injectedDylibNames = Set<String>()
+        let frameworksURL = bundleURL.appendingPathComponent("Frameworks")
+        if let enumerator = FileManager.default.enumerator(
+            at: frameworksURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) {
+            for case let itemURL as URL in enumerator {
+                if itemURL.pathExtension.lowercased() == "dylib" ||
+                    (checkIsBundle(itemURL) && !itemURL.path.hasSuffix(".\(Self.alternateSuffix)"))
+                {
+                    if hasAlternate(itemURL) {
+                        if let current = try? loadedDylibsOfMachO(itemURL),
+                           let original = try? loadedDylibsOfMachO(Self.alternateURL(for: itemURL))
+                        {
+                            for name in current where !original.contains(name) {
+                                let component = URL(fileURLWithPath: name).lastPathComponent
+                                injectedDylibNames.insert(component)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also check the main executable's backup
+        if let execURL = executableURL, hasAlternate(execURL) {
+            if let current = try? loadedDylibsOfMachO(execURL),
+               let original = try? loadedDylibsOfMachO(Self.alternateURL(for: execURL))
+            {
+                for name in current where !original.contains(name) {
+                    let component = URL(fileURLWithPath: name).lastPathComponent
+                    injectedDylibNames.insert(component)
+                }
+            }
+        }
+
+        // Check if any of the injected dylib names still exist as files in Frameworks/
+        if let frameworksContent = try? FileManager.default.contentsOfDirectory(at: frameworksURL, includingPropertiesForKeys: nil) {
+            for url in frameworksContent {
+                if injectedDylibNames.contains(url.lastPathComponent) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     // MARK: - Shared Methods
 
     func frameworkMachOsInBundle(_ target: URL) throws -> OrderedSet<URL> {

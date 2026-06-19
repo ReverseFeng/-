@@ -269,6 +269,20 @@ extension InjectorV3 {
         }
     }
 
+    /// Force re-sign and apply CoreTrust bypass.
+    /// Unlike `cmdCoreTrustBypass`, this always re-signs even if a code signature already exists.
+    /// This is critical for the eject path where optool has modified the binary but left
+    /// LC_CODE_SIGNATURE intact — the existing signature is now invalid and must be regenerated.
+    func cmdCoreTrustBypassForced(_ target: URL, teamID: String) throws {
+        try cmdPseudoSign(target, force: true)
+        let retCode = try Execute.rootSpawn(binary: Self.ctBypassBinaryURL.path, arguments: [
+            "-r", "-i", target.path, "-t", teamID,
+        ], ddlog: logger)
+        guard case let .exit(code) = retCode, code == EXIT_SUCCESS else {
+            try throwCommandFailure("ct_bypass", reason: retCode)
+        }
+    }
+
     // MARK: - insert_dylib
 
     fileprivate static let insertDylibBinaryURL = findExecutable("insert_dylib")
